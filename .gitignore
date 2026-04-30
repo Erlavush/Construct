@@ -1,0 +1,6 @@
+# Godot 4+ specific ignores
+.godot/
+/android/
+
+# Create assets are All Rights Reserved; keep copied test assets local/private.
+/assets/private_temp/

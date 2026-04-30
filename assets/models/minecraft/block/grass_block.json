@@ -1,0 +1,21 @@
+{
+  "textures": {
+    "top": "minecraft:block/grass_block",
+    "side": "minecraft:block/grass_block",
+    "bottom": "minecraft:block/grass_block"
+  },
+  "elements": [
+    {
+      "from": [0, 0, 0],
+      "to": [16, 16, 16],
+      "faces": {
+        "up": { "texture": "#top" },
+        "down": { "texture": "#bottom" },
+        "north": { "texture": "#side" },
+        "south": { "texture": "#side" },
+        "east": { "texture": "#side" },
+        "west": { "texture": "#side" }
+      }
+    }
+  ]
+}
