@@ -24,9 +24,11 @@ const FACE_NAME_TO_DIRECTION := {
 var _materials: Dictionary = {}
 var _model_loader: RefCounted = ModelLoaderScript.new()
 var _chunk_mesh_instances: Dictionary = {}
+var _block_mesh_instances: Dictionary = {}
 
 # Per-block-id caches (models don't change at runtime)
 var _model_cache: Dictionary = {}
+var _block_mesh_cache: Dictionary = {}
 var _definition_cache: Dictionary = {}
 var _is_full_cube_cache: Dictionary = {}
 
@@ -35,14 +37,26 @@ func render_world(world) -> void:
 	_ensure_base_materials()
 	_populate_caches(world)
 
-	var active_chunks: Dictionary = {}
-	for chunk_pos in world._chunks.keys():
-		active_chunks[chunk_pos] = true
-		_render_chunk(world, chunk_pos)
-
 	for chunk_pos in _chunk_mesh_instances.keys():
-		if not active_chunks.has(chunk_pos):
-			_remove_chunk_mesh_instance(chunk_pos)
+		_remove_chunk_mesh_instance(chunk_pos)
+
+	var active_blocks: Dictionary = {}
+	for chunk_pos in world._chunks.keys():
+		var chunk = world._chunks[chunk_pos]
+		var chunk_offset_x: int = chunk.chunk_pos.x * world.CHUNK_SIZE
+		var chunk_offset_z: int = chunk.chunk_pos.y * world.CHUNK_SIZE
+		for local_pos in chunk._blocks.keys():
+			var world_pos := Vector3i(
+				chunk_offset_x + local_pos.x,
+				local_pos.y,
+				chunk_offset_z + local_pos.z
+			)
+			active_blocks[world_pos] = true
+			_render_block_at_position(world, world_pos)
+
+	for world_pos in _block_mesh_instances.keys():
+		if not active_blocks.has(world_pos):
+			_remove_block_mesh_instance(world_pos)
 
 
 
@@ -55,24 +69,133 @@ func render_dirty_positions(world, dirty_positions: Array) -> void:
 	_ensure_base_materials()
 	_populate_caches(world)
 
-	var dirty_chunks: Dictionary = {}
 	for raw_pos in dirty_positions:
-		if not (raw_pos is Vector3i):
-			continue
-		dirty_chunks[world.world_to_chunk_pos(raw_pos)] = true
+		if raw_pos is Vector3i:
+			_render_block_at_position(world, raw_pos)
 
-	for chunk_pos in dirty_chunks.keys():
-		_render_chunk(world, chunk_pos)
+
+func render_dirty_chunks(world, dirty_chunks: Array) -> void:
+	if dirty_chunks.is_empty():
+		return
+
+	_ensure_base_materials()
+	_populate_caches(world)
+
+	for raw_chunk_pos in dirty_chunks:
+		if raw_chunk_pos is Vector2i:
+			_render_chunk(world, raw_chunk_pos)
 
 
 func clear_caches() -> void:
 	for chunk_pos in _chunk_mesh_instances.keys():
 		_remove_chunk_mesh_instance(chunk_pos)
+	for world_pos in _block_mesh_instances.keys():
+		_remove_block_mesh_instance(world_pos)
 	_materials.clear()
 	_model_cache.clear()
+	_block_mesh_cache.clear()
 	_definition_cache.clear()
 	_is_full_cube_cache.clear()
 	_model_loader = null
+
+
+func _render_block_at_position(world, world_pos: Vector3i) -> void:
+	var state = world.get_block(world_pos)
+	if state == null:
+		_remove_block_mesh_instance(world_pos)
+		return
+
+	var definition = _definition_cache.get(state.block_id)
+	if definition == null:
+		_remove_block_mesh_instance(world_pos)
+		return
+
+	if definition.is_full_cube and _is_fully_occluded(world, world_pos):
+		_remove_block_mesh_instance(world_pos)
+		return
+
+	var mesh: ArrayMesh = _get_cached_block_mesh(definition, state)
+	if mesh == null:
+		_remove_block_mesh_instance(world_pos)
+		return
+
+	var mesh_instance := _get_block_mesh_instance(world_pos)
+	mesh_instance.position = Vector3(world_pos)
+	mesh_instance.mesh = mesh
+
+
+func _get_block_mesh_instance(world_pos: Vector3i) -> MeshInstance3D:
+	if _block_mesh_instances.has(world_pos):
+		return _block_mesh_instances[world_pos]
+
+	var mesh_instance := MeshInstance3D.new()
+	mesh_instance.name = "Block_%d_%d_%d" % [world_pos.x, world_pos.y, world_pos.z]
+	add_child(mesh_instance)
+	_block_mesh_instances[world_pos] = mesh_instance
+	return mesh_instance
+
+
+func _remove_block_mesh_instance(world_pos: Vector3i) -> void:
+	var mesh_instance = _block_mesh_instances.get(world_pos)
+	if mesh_instance != null:
+		mesh_instance.queue_free()
+	_block_mesh_instances.erase(world_pos)
+
+
+func _get_cached_block_mesh(definition, state) -> ArrayMesh:
+	var cache_key := _get_block_mesh_cache_key(state)
+	if _block_mesh_cache.has(cache_key):
+		return _block_mesh_cache[cache_key]
+
+	var mesh := _build_block_mesh(definition, state)
+	_block_mesh_cache[cache_key] = mesh
+	return mesh
+
+
+func _get_block_mesh_cache_key(state) -> String:
+	if state.properties.is_empty():
+		return state.block_id
+	return state.block_id + "|" + str(state.properties)
+
+
+func _build_block_mesh(definition, state) -> ArrayMesh:
+	var builders := {}
+	var model: Dictionary = _get_cached_model(state.block_id, state)
+	if model.is_empty():
+		_add_fallback_cube_unculled(builders, definition)
+	else:
+		_add_model_unculled(builders, model)
+
+	var mesh := ArrayMesh.new()
+	for material_key in builders.keys():
+		_commit_surface(mesh, builders[material_key], _materials[material_key])
+	return mesh
+
+
+func _add_fallback_cube_unculled(builders: Dictionary, definition) -> void:
+	for direction in FACE_DIRECTIONS:
+		var material_key := _get_material_key(definition, direction)
+		if not builders.has(material_key):
+			builders[material_key] = _create_surface_builder()
+		_add_face(builders[material_key], Vector3i.ZERO, direction)
+
+
+func _add_model_unculled(builders: Dictionary, model: Dictionary) -> void:
+	var elements: Array = model.get("elements", [])
+	for element in elements:
+		if not (element is Dictionary):
+			continue
+		var faces: Dictionary = element.get("faces", {})
+		for face_name in faces.keys():
+			var direction: Vector3i = FACE_NAME_TO_DIRECTION.get(str(face_name), Vector3i.ZERO)
+			if direction == Vector3i.ZERO:
+				continue
+
+			var face: Dictionary = faces[face_name]
+			var material_key: String = _get_model_material_key(model, str(face.get("texture", "")))
+			if not builders.has(material_key):
+				builders[material_key] = _create_surface_builder()
+			_add_model_face(builders[material_key], Vector3i.ZERO, element, str(face_name), direction, face, model)
 
 
 func _render_chunk(world, chunk_pos: Vector2i) -> void:

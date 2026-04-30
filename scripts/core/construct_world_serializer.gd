@@ -44,7 +44,7 @@ static func save_world(world, save_path: String) -> bool:
 		push_error("Failed to open world save for writing %s: %s" % [save_path, error_string(FileAccess.get_open_error())])
 		return false
 
-	file.store_string(JSON.stringify(payload, "\t"))
+	file.store_string(JSON.stringify(payload))
 	return true
 
 

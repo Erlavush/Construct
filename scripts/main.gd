@@ -14,7 +14,8 @@ const HotbarUIScript = preload("res://scripts/ui/hotbar_ui.gd")
 const STARTING_CHUNK_SIZE := 16
 const STARTING_CHUNK_CENTER := Vector3(8.0, -0.25, 8.0)
 const WORLD_SAVE_PATH := "user://worlds/dev_world.json"
-const SAVE_DEBOUNCE_SECONDS := 1.0
+const SAVE_DEBOUNCE_SECONDS := 2.0
+const SAVE_RETRY_SECONDS := 0.5
 
 var _clock
 var _world
@@ -148,9 +149,10 @@ func _on_world_edited() -> void:
 	_mesh_dirty = true
 	# Restart the debounce timer — save only after edits settle.
 	_save_timer.start(SAVE_DEBOUNCE_SECONDS)
-	_debug_overlay.refresh()
-	_hotbar_ui.refresh()
 
 
 func _do_save() -> void:
+	if _mesh_dirty or Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
+		_save_timer.start(SAVE_RETRY_SECONDS)
+		return
 	WorldSerializerScript.save_world(_world, WORLD_SAVE_PATH)

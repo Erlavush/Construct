@@ -6,6 +6,7 @@ signal world_edited
 const MAX_PICK_DISTANCE := 256.0
 const OUTLINE_PADDING := 0.0125
 const GHOST_ALPHA := 0.35
+const RAY_EPSILON := 0.000001
 
 var _world
 var _camera_rig
@@ -96,10 +97,11 @@ func _process(_delta: float) -> void:
 
 
 func _set_selection(world_pos: Vector3i, state, normal: Vector3) -> void:
-	var changed := not _has_selection or _selected_pos != world_pos
+	var selected_normal := Vector3i(roundi(normal.x), roundi(normal.y), roundi(normal.z))
+	var changed: bool = not _has_selection or _selected_pos != world_pos or _selected_normal != selected_normal or _selected_state != state
 	_has_selection = true
 	_selected_pos = world_pos
-	_selected_normal = Vector3i(roundi(normal.x), roundi(normal.y), roundi(normal.z))
+	_selected_normal = selected_normal
 	_selected_state = state
 
 	if changed:
@@ -107,9 +109,9 @@ func _set_selection(world_pos: Vector3i, state, normal: Vector3) -> void:
 		_outline.material_override = _outline_material
 		_outline.visible = true
 
-	if _debug_overlay != null:
-		_debug_overlay.set_selected_block(world_pos, state, _selected_normal, world_pos + _selected_normal)
-	_update_placement_ghost(world_pos + _selected_normal)
+		if _debug_overlay != null:
+			_debug_overlay.set_selected_block(world_pos, state, _selected_normal, world_pos + _selected_normal)
+		_update_placement_ghost(world_pos + _selected_normal)
 
 
 func _clear_selection() -> void:
@@ -246,44 +248,88 @@ func _update_placement_ghost(place_pos: Vector3i) -> void:
 
 
 func _raycast_world(ray_origin: Vector3, ray_direction: Vector3) -> Dictionary:
+	var direction := ray_direction.normalized()
+	if direction.length_squared() <= RAY_EPSILON:
+		return {}
+
+	var current_pos := Vector3i(
+		floori(ray_origin.x),
+		floori(ray_origin.y),
+		floori(ray_origin.z)
+	)
+	var step := Vector3i.ZERO
+	var t_max := Vector3(INF, INF, INF)
+	var t_delta := Vector3(INF, INF, INF)
+
+	if absf(direction.x) > RAY_EPSILON:
+		step.x = 1 if direction.x > 0.0 else -1
+		var boundary_x := float(current_pos.x + (1 if step.x > 0 else 0))
+		t_max.x = maxf(0.0, (boundary_x - ray_origin.x) / direction.x)
+		t_delta.x = 1.0 / absf(direction.x)
+	if absf(direction.y) > RAY_EPSILON:
+		step.y = 1 if direction.y > 0.0 else -1
+		var boundary_y := float(current_pos.y + (1 if step.y > 0 else 0))
+		t_max.y = maxf(0.0, (boundary_y - ray_origin.y) / direction.y)
+		t_delta.y = 1.0 / absf(direction.y)
+	if absf(direction.z) > RAY_EPSILON:
+		step.z = 1 if direction.z > 0.0 else -1
+		var boundary_z := float(current_pos.z + (1 if step.z > 0 else 0))
+		t_max.z = maxf(0.0, (boundary_z - ray_origin.z) / direction.z)
+		t_delta.z = 1.0 / absf(direction.z)
+
+	var travelled := 0.0
+	while travelled <= MAX_PICK_DISTANCE:
+		var hit := _intersect_block_at(current_pos, ray_origin, direction, travelled)
+		if not hit.is_empty():
+			return hit
+
+		if t_max.x <= t_max.y and t_max.x <= t_max.z:
+			current_pos.x += step.x
+			travelled = t_max.x
+			t_max.x += t_delta.x
+		elif t_max.y <= t_max.z:
+			current_pos.y += step.y
+			travelled = t_max.y
+			t_max.y += t_delta.y
+		else:
+			current_pos.z += step.z
+			travelled = t_max.z
+			t_max.z += t_delta.z
+
+	return {}
+
+
+func _intersect_block_at(world_pos: Vector3i, ray_origin: Vector3, ray_direction: Vector3, min_distance: float) -> Dictionary:
+	var state = _world.get_block(world_pos)
+	if state == null:
+		return {}
+
+	var definition = _world.block_registry.get_block(state.block_id)
+	if definition == null or not definition.is_solid:
+		return {}
+
 	var best_hit := {}
-	var best_distance := MAX_PICK_DISTANCE
+	var best_distance := MAX_PICK_DISTANCE + 1.0
+	for box in definition.get_outline_boxes(state):
+		var box_min := Vector3(world_pos) + (box["min"] as Vector3)
+		var box_max := Vector3(world_pos) + (box["max"] as Vector3)
+		var hit := _intersect_ray_aabb(ray_origin, ray_direction, box_min, box_max)
+		if hit.is_empty():
+			continue
 
-	for chunk_pos in _world._chunks.keys():
-		var chunk = _world._chunks[chunk_pos]
-		var chunk_offset_x: int = chunk.chunk_pos.x * _world.CHUNK_SIZE
-		var chunk_offset_z: int = chunk.chunk_pos.y * _world.CHUNK_SIZE
-
-		for local_pos in chunk._blocks.keys():
-			var state = chunk._blocks[local_pos]
-			if state == null:
-				continue
-
-			var definition = _world.block_registry.get_block(state.block_id)
-			if definition == null or not definition.is_solid:
-				continue
-
-			var world_pos := Vector3i(
-				chunk_offset_x + local_pos.x,
-				local_pos.y,
-				chunk_offset_z + local_pos.z
-			)
-			for box in definition.get_outline_boxes(state):
-				var box_min := Vector3(world_pos) + (box["min"] as Vector3)
-				var box_max := Vector3(world_pos) + (box["max"] as Vector3)
-				var hit := _intersect_ray_aabb(ray_origin, ray_direction, box_min, box_max)
-				if hit.is_empty():
-					continue
-
-				var distance := hit["distance"] as float
-				if distance < best_distance:
-					best_distance = distance
-					best_hit = {
-						"world_pos": world_pos,
-						"state": state,
-						"distance": distance,
-						"normal": hit["normal"],
-					}
+		var distance := hit["distance"] as float
+		if distance > MAX_PICK_DISTANCE:
+			continue
+		if distance + 0.001 < min_distance:
+			continue
+		if distance < best_distance:
+			best_distance = distance
+			best_hit = {
+				"world_pos": world_pos,
+				"state": state,
+				"distance": distance,
+				"normal": hit["normal"],
+			}
 
 	return best_hit
 
